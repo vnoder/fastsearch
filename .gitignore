@@ -1,0 +1,34 @@
+# Gitignore for Rust projects and common build artifacts
+# -------------------------------------------------------
+# Rust build output
+/target/
+**/target/
+# Cargo lock (optional, uncomment if you want to ignore it)
+# Cargo.lock
+# Executable files
+*.exe
+*.dll
+*.so
+*.dylib
+# Object files
+*.o
+*.obj
+# Generated files
+*.log
+*.tmp
+*~
+# OS generated files
+.DS_Store
+Thumbs.db
+# Python cache (if any)
+__pycache__/
+*.pyc
+# IDE/editor files
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+# Other common artifacts
+node_modules/
+dist/
+build/
