@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use fastsearch::index::{PagedParentFrns, SearchQuery, VolumeIndex};
 use fastsearch::ntfs_sync::{LoadMode, open_or_build_index, sync_usn_with_handle};
-use fastsearch::win32_ntfs::{NTFS_ROOT_INDEX, VolumeHandle};
+use fastsearch::win32_ntfs::{NTFS_ROOT_INDEX, VolumeHandle, VolumeKind};
 
 fn print_usage() {
     println!("fastsearch - Rust NTFS MFT + USN Journal 索引与检索速度验证工具\n");
@@ -288,9 +288,14 @@ fn main() {
     match mode {
         LoadMode::MftFullBuild(stats) => {
             println!("=== {} 全量索引完成 ===", stats.volume_kind.as_str());
+            if stats.volume_kind == VolumeKind::Refs && !stats.journal_active {
+                println!(
+                    "警告: 未启用 USN Journal，本次为目录全量遍历；增量恢复不可用（可运行 `fsutil usn createjournal <盘符>: 33554432 0` 启用）"
+                );
+            }
             if stats.journal_truncated {
                 println!(
-                    "警告: USN 日志已回绕 (FirstUsn > 0)，早于日志窗口的文件可能缺失；建议重建日志后再索引"
+                    "警告: 索引期间 USN 日志发生回绕，遍历期间的部分变更可能未追平"
                 );
             }
             println!(

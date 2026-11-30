@@ -2,6 +2,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::index::{PagedParentFrns, VolumeIndex};
+use crate::refs_walk;
 use crate::win32_ntfs::{
     MftEnumData, NtfsError, ReadUsnJournalData, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE,
     USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE,
@@ -33,6 +34,8 @@ pub struct MftBuildStats {
     pub usn_record_major_version: u16,
     /// ReFS only: the journal's first USN is non-zero, so older files may be missing.
     pub journal_truncated: bool,
+    /// Whether a USN journal existed when the index was built.
+    pub journal_active: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -58,48 +61,80 @@ pub enum LoadMode {
     },
 }
 
-/// ReFS full build: replay every USN record from `FirstUsn` to `NextUsn`.
+/// ReFS full build: walk the directory tree, then catch up via the USN journal.
 ///
-/// `FSCTL_ENUM_USN_DATA` fails with `ERROR_INVALID_FUNCTION` on ReFS, so the
-/// change journal is the only online source of names and parent IDs. A fresh
-/// journal contains a create record for every file; a wrapped journal only
-/// covers its live window, which `journal_truncated` reports.
-fn build_index_from_usn_journal(
+/// `FSCTL_ENUM_USN_DATA` fails with `ERROR_INVALID_FUNCTION` on ReFS, and a
+/// journal-only replay is lossy once the journal wraps or was created after the
+/// files. The directory walk is the complete base; the journal only applies
+/// changes that landed while the walk was running.
+fn build_index_from_refs(
     handle: &VolumeHandle,
     drive_letter: char,
     volume_kind: VolumeKind,
 ) -> Result<(VolumeIndex, MftBuildStats), NtfsError> {
     let total_start = Instant::now();
-    let journal = match handle.query_usn_journal() {
-        Ok(j) => j,
-        Err(NtfsError::JournalNotActive(drive)) => {
-            return Err(NtfsError::RefsJournalRequired(drive));
-        }
-        Err(e) => return Err(e),
-    };
-    let journal_truncated = journal.first_usn > 0;
+    let journal_before = handle.query_usn_journal().ok();
+    let journal_active = journal_before.is_some();
+    let start_usn = journal_before.as_ref().map(|j| j.next_usn).unwrap_or(0);
 
     let mut index = VolumeIndex::with_capacity(drive_letter, 200_000);
     index.set_volume_kind(volume_kind);
-    index.journal_id = journal.usn_journal_id;
-    index.last_usn = journal.first_usn;
+    let mut parent_frns = PagedParentFrns::new();
+    let mut walked = 0usize;
 
     let scan_start = Instant::now();
-    let sync = sync_usn_with_handle(handle, &mut index, false)?;
+    refs_walk::walk(drive_letter, |id, parent_id, name, is_dir| {
+        let frn = index.intern_file_id(id);
+        let parent_frn = index.intern_parent_id(parent_id);
+        index.push_mft_entry_with_parent_buf(frn, parent_frn, name, is_dir, &mut parent_frns);
+        walked += 1;
+    })?;
     let mft_scan_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
-    index.shrink_to_fit();
 
+    let resolve_start = Instant::now();
+    index.resolve_parents(parent_frns);
+    let resolve_parents_ms = resolve_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut usn_catchup_records = 0usize;
+    let mut usn_catchup_ms = 0.0;
+    let mut usn_record_major_version = 0u16;
+    let mut journal_truncated = false;
+
+    if let Some(journal) = journal_before {
+        index.journal_id = journal.usn_journal_id;
+        index.last_usn = start_usn;
+        match sync_usn_with_handle(handle, &mut index, false) {
+            Ok(sync) => {
+                usn_catchup_records = sync.records_read;
+                usn_catchup_ms = sync.elapsed_ms;
+                usn_record_major_version = sync.usn_record_major_version;
+            }
+            Err(NtfsError::JournalEntryDeleted) => {
+                // The journal wrapped while walking. The walk itself is still
+                // complete, but changes during the walk may be missing.
+                journal_truncated = true;
+                if let Ok(current) = handle.query_usn_journal() {
+                    index.journal_id = current.usn_journal_id;
+                    index.last_usn = current.first_usn;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    index.shrink_to_fit();
     let stats = MftBuildStats {
         mft_scan_ms,
-        resolve_parents_ms: 0.0,
-        usn_catchup_ms: 0.0,
+        resolve_parents_ms,
+        usn_catchup_ms,
         total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-        mft_records_read: sync.records_read,
-        usn_catchup_records: 0,
+        mft_records_read: walked,
+        usn_catchup_records,
         estimated_mft_records: index.alive_count() as u64,
         volume_kind,
-        usn_record_major_version: sync.usn_record_major_version,
+        usn_record_major_version,
         journal_truncated,
+        journal_active,
     };
     Ok((index, stats))
 }
@@ -107,15 +142,15 @@ fn build_index_from_usn_journal(
 /// Builds a fresh `VolumeIndex`.
 ///
 /// NTFS uses MFT bulk enumeration (`FSCTL_ENUM_USN_DATA`) plus a USN catch-up.
-/// ReFS rejects that FSCTL with `ERROR_INVALID_FUNCTION`, so it replays the USN
-/// journal from `FirstUsn` instead.
+/// ReFS rejects that FSCTL with `ERROR_INVALID_FUNCTION`, so it walks the
+/// directory tree and then applies USN records that landed during the walk.
 pub fn build_index_from_mft(drive_letter: char) -> Result<(VolumeIndex, MftBuildStats), NtfsError> {
     let total_start = Instant::now();
     let handle = VolumeHandle::open(drive_letter)?;
     let volume_kind = handle.volume_kind();
 
     if volume_kind == VolumeKind::Refs {
-        return build_index_from_usn_journal(&handle, drive_letter, volume_kind);
+        return build_index_from_refs(&handle, drive_letter, volume_kind);
     }
 
     // FSCTL_GET_NTFS_VOLUME_DATA is NTFS-only; on ReFS fall back to a
@@ -200,6 +235,7 @@ pub fn build_index_from_mft(drive_letter: char) -> Result<(VolumeIndex, MftBuild
         volume_kind,
         usn_record_major_version,
         journal_truncated: false,
+        journal_active: journal_before.is_some(),
     };
 
     Ok((index, stats))

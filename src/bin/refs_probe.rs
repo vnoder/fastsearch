@@ -4,8 +4,10 @@ use fastsearch::win32_ntfs::{
 };
 
 fn main() {
-    let drive = std::env::args()
-        .nth(1)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let drive = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
         .and_then(|s| s.chars().next())
         .unwrap_or('R')
         .to_ascii_uppercase();
@@ -18,6 +20,21 @@ fn main() {
         }
     };
     println!("volume kind: {:?}", handle.volume_kind());
+
+    if args.iter().any(|a| a == "--create-journal") {
+        match handle.create_usn_journal(32 * 1024 * 1024, 0) {
+            Ok(()) => println!("create_usn_journal: ok"),
+            Err(e) => println!("create_usn_journal: ERR {e}"),
+        }
+        match handle.query_usn_journal() {
+            Ok(j) => println!(
+                "query_usn_journal: id={:#x} first={} next={} max_size={:#x}",
+                j.usn_journal_id, j.first_usn, j.next_usn, j.maximum_size
+            ),
+            Err(e) => println!("query_usn_journal: ERR {e}"),
+        }
+        return;
+    }
 
     match handle.query_ntfs_volume_data() {
         Ok(v) => println!(

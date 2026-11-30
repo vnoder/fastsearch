@@ -20,9 +20,19 @@ pub const ERROR_JOURNAL_ENTRY_DELETED: i32 = 1181;
 pub const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
 pub const FSCTL_ENUM_USN_DATA: u32 = 0x0009_00B3;
 pub const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
+pub const FSCTL_CREATE_USN_JOURNAL: u32 = 0x0009_00E7;
 pub const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
 
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+pub const FILE_LIST_DIRECTORY: u32 = 0x0000_0001;
+pub const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+pub const ERROR_NO_MORE_FILES: i32 = 18;
+
+/// `FILE_INFO_BY_HANDLE_CLASS` values used for ReFS directory walks.
+const FILE_ID_INFO_CLASS: u32 = 0x12;
+const FILE_ID_EXTD_DIRECTORY_INFO_CLASS: u32 = 0x13;
 
 /// Filesystem flavour of a mounted volume, as reported by `GetVolumeInformationW`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,6 +146,13 @@ pub struct UsnJournalData {
     pub next_usn: i64,
     pub lowest_valid_usn: i64,
     pub max_usn: i64,
+    pub maximum_size: u64,
+    pub allocation_delta: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CreateUsnJournalData {
     pub maximum_size: u64,
     pub allocation_delta: u64,
 }
@@ -325,6 +342,13 @@ unsafe extern "system" {
         lp_file_system_name_buffer: *mut u16,
         n_file_system_name_size: u32,
     ) -> i32;
+
+    fn GetFileInformationByHandleEx(
+        h_file: *mut c_void,
+        file_information_class: u32,
+        lp_file_information: *mut c_void,
+        dw_buffer_size: u32,
+    ) -> i32;
 }
 
 /// Reads the filesystem name for `drive` (e.g. `NTFS`, `ReFS`).
@@ -381,8 +405,6 @@ impl Drop for VolumeHandle {
 pub enum NtfsError {
     AccessDenied(char),
     JournalNotActive(char),
-    /// ReFS has no MFT enumeration; a USN journal is the only online source.
-    RefsJournalRequired(char),
     JournalEntryDeleted,
     Io(io::Error),
 }
@@ -397,10 +419,6 @@ impl fmt::Display for NtfsError {
             Self::JournalNotActive(drive) => {
                 write!(f, "卷 {drive}: 未启用 USN Journal (可运行 `fsutil usn createjournal` 启用)")
             }
-            Self::RefsJournalRequired(drive) => write!(
-                f,
-                "卷 {drive}: 是 ReFS，但不支持 MFT 枚举且未启用 USN Journal；请先运行 `fsutil usn createjournal {drive}: 33554432 0`"
-            ),
             Self::JournalEntryDeleted => {
                 write!(f, "USN 日志旧记录已被循环覆盖 (需要回退到 MFT 全量重建)")
             }
@@ -502,6 +520,39 @@ impl VolumeHandle {
         Ok(out)
     }
 
+    /// Creates the volume's USN journal (32 MiB default is the driver floor).
+    ///
+    /// `fsutil usn createjournal` can report a spurious error on ReFS even when
+    /// the journal is created, so callers should verify with
+    /// [`Self::query_usn_journal`] afterwards.
+    pub fn create_usn_journal(
+        &self,
+        maximum_size: u64,
+        allocation_delta: u64,
+    ) -> Result<(), NtfsError> {
+        let data = CreateUsnJournalData {
+            maximum_size,
+            allocation_delta,
+        };
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle,
+                FSCTL_CREATE_USN_JOURNAL,
+                (&raw const data).cast::<c_void>(),
+                size_of::<CreateUsnJournalData>() as u32,
+                null_mut(),
+                0,
+                &raw mut bytes_returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(self.map_last_error());
+        }
+        Ok(())
+    }
+
     /// Reads one batch of MFT entries starting at `enum_data.start_file_reference_number`.
     /// Returns `Ok(Some(bytes_returned))` if data was written into `buf`,
     /// or `Ok(None)` when `ERROR_HANDLE_EOF` is reached.
@@ -595,6 +646,165 @@ impl VolumeHandle {
             _ => NtfsError::Io(io::Error::from_raw_os_error(code)),
         }
     }
+}
+
+/// One entry returned by `FileIdExtdDirectoryInfo` during a ReFS directory walk.
+#[derive(Debug, Clone)]
+pub struct DirEntryInfo {
+    pub file_id: FileId128,
+    pub attributes: u32,
+    pub name: String,
+}
+
+impl DirEntryInfo {
+    #[inline]
+    pub fn is_dir(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+
+    #[inline]
+    pub fn is_reparse_point(&self) -> bool {
+        (self.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+}
+
+/// Directory handle used for `FileIdExtdDirectoryInfo` enumeration.
+///
+/// Unlike `FindFirstFileW`, this returns the full 128-bit `FILE_ID_128` on ReFS
+/// as well as the 64-bit ID on NTFS.
+pub struct DirectoryHandle {
+    handle: *mut c_void,
+}
+
+impl Drop for DirectoryHandle {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+impl DirectoryHandle {
+    pub fn open(path: &str) -> Result<Self, NtfsError> {
+        let widened = if path.len() >= 248 && !path.starts_with("\\\\?\\") {
+            format!("\\\\?\\{path}")
+        } else {
+            path.to_string()
+        };
+        let wide: Vec<u16> = widened.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(NtfsError::from(io::Error::last_os_error()));
+        }
+        Ok(Self { handle })
+    }
+
+    /// Full 128-bit ID of the directory itself.
+    pub fn file_id(&self) -> Result<FileId128, NtfsError> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileIdInfo {
+            volume_serial_number: u64,
+            file_id: [u8; 16],
+        }
+
+        let mut info = FileIdInfo::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.handle,
+                FILE_ID_INFO_CLASS,
+                (&raw mut info).cast::<c_void>(),
+                size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(NtfsError::from(io::Error::last_os_error()));
+        }
+        Ok(FileId128 {
+            low: u64::from_le_bytes(info.file_id[0..8].try_into().unwrap()),
+            high: u64::from_le_bytes(info.file_id[8..16].try_into().unwrap()),
+        })
+    }
+
+    /// Reads one buffered batch of `FILE_ID_EXTD_DIR_INFO` entries.
+    /// `Ok(None)` means the directory is exhausted.
+    pub fn read_directory_batch(
+        &self,
+        buf: &mut [u8],
+    ) -> Result<Option<Vec<DirEntryInfo>>, NtfsError> {
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.handle,
+                FILE_ID_EXTD_DIRECTORY_INFO_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            let code = unsafe { GetLastError() } as i32;
+            if code == ERROR_NO_MORE_FILES {
+                return Ok(None);
+            }
+            return Err(NtfsError::from(io::Error::from_raw_os_error(code)));
+        }
+
+        let mut entries = Vec::new();
+        let mut off = 0usize;
+        // FILE_ID_EXTD_DIR_INFO: header is 88 bytes, FileName follows.
+        while off + 88 <= buf.len() {
+            let next = read_u32_le(buf, off) as usize;
+            let attributes = read_u32_le(buf, off + 56);
+            let name_len = read_u32_le(buf, off + 60) as usize;
+            let name_off = off + 88;
+            if name_off + name_len > buf.len() {
+                break;
+            }
+            let file_id = FileId128 {
+                low: read_u64_le(buf, off + 72),
+                high: read_u64_le(buf, off + 80),
+            };
+            let name = decode_utf16le(&buf[name_off..name_off + name_len]);
+            if !name.is_empty() {
+                entries.push(DirEntryInfo {
+                    file_id,
+                    attributes,
+                    name,
+                });
+            }
+            if next == 0 {
+                break;
+            }
+            off += next;
+        }
+
+        if entries.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(entries))
+        }
+    }
+}
+
+/// Decodes UTF-16LE bytes, replacing unpaired surrogates.
+fn decode_utf16le(bytes: &[u8]) -> String {
+    let units = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]));
+    std::char::decode_utf16(units)
+        .map(|ch| ch.unwrap_or('\u{FFFD}'))
+        .collect()
 }
 
 /// Zero-copy parsed view over a `USN_RECORD_V2` or `USN_RECORD_V3` inside an I/O buffer.

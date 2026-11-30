@@ -144,7 +144,7 @@ ReFS 版本号是 `major.minor` 打包值，位于 VBR 偏移 `0x28`，随格式
 | #3 USN_RECORD_V3 解析 | 代码 + 单测 + 真机完成 | `FileId128`、V3 高低 8 字节、V2 高位补 0、未知版本跳过 |
 | #4 索引层 128-bit | 代码 + 单测 + 真机完成 | `FileIdInterner`、快照 v4、ReFS root OID 0x600、compact 回收 interner |
 | #5 增量恢复 + 回归 | 代码 + 脚本完成，真机 PASS | USN 重启检测（`last_usn > next_usn`）、`scripts/refs-smoke.ps1` |
-| #7 ReFS 枚举架构调整 | 代码 + 真机 PASS | `FSCTL_ENUM_USN_DATA` 在 ReFS 不可用；全量改走 `FirstUsn → NextUsn` 回放 |
+| #7 ReFS 枚举架构调整 | 代码 + 真机 PASS | `FSCTL_ENUM_USN_DATA` 在 ReFS 不可用；全量改走递归目录遍历（`FileIdExtdDirectoryInfo`），USN 只做增量追平 |
 
 测试与基准：
 
@@ -174,12 +174,25 @@ ReFS 版本号是 `major.minor` 打包值，位于 VBR 偏移 `0x28`，随格式
 | `FSCTL_ENUM_USN_DATA` V1 (2..=3) | ERR 1 `ERROR_INVALID_FUNCTION` |
 | `FSCTL_READ_USN_JOURNAL` V1 | OK，410 条 `USN_RECORD_V3` |
 
-架构调整：ReFS 全量建库改为从 `FirstUsn` 回放 USN Journal（issue #7），不再调用 MFT 枚举。
+架构调整（issue #7）：
+
+- **全量建库 = 递归目录遍历**：用 `GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` 拿到每个条目的 128-bit `FILE_ID_128`、属性和名称，父 ID 就是当前目录 ID。这样不依赖 USN 日志窗口，历史文件不会丢。
+- **USN 只做增量**：遍历前记录 `NextUsn`，遍历结束后回放这段区间的记录，追平遍历期间发生的变更。
+- 没有 journal 时仍可完成全量遍历，只是增量恢复不可用（CLI 会告警）。
+- 日志回绕不再影响全量结果的完整性，只影响遍历期间变更的追平。
 
 端到端 smoke（`scripts/refs-smoke.ps1`）结果 **PASS**：
 
-- 全量：720 条记录 → 存活 103 条，`report_099.txt` 命中；
+- 全量：目录遍历 103 条，`report_099.txt` 命中；
 - 增量：改名/删除/新增后读取 34 条，`renamed_000.txt` 保留、`report_001.txt` 消失、`report_109.txt` 可见。
+
+「文件早于 journal」专项（`scripts/refs-prejournal.ps1`）结果 **PASS**：
+
+1. 删除 journal → 创建 5 个文件 → 全量遍历仍找到全部 5 个（`JournalID=0`，告警提示增量不可用）；
+2. 用 `FSCTL_CREATE_USN_JOURNAL` 创建 journal → 重建；
+3. 改名一个旧文件 + 新增文件 → 快照增量从 USN 0→360 追平：旧文件仍在、改名后的新名称可见、旧名称消失、新增文件可见。
+
+这直接证明：**USN 窗口之外的文件不会丢失**。
 
 复现：
 

@@ -55,6 +55,7 @@ $volumePath = "${Drive}:"
 if (-not (Test-Path $Exe)) {
     throw "fastsearch.exe not found: $Exe (run: cargo build --release)"
 }
+$probe = Join-Path (Split-Path $Exe) 'refs_probe.exe'
 
 Write-Host "== volume ==" -ForegroundColor Cyan
 $volume = Get-Volume -DriveLetter $Drive -ErrorAction Stop
@@ -72,8 +73,17 @@ Write-Host "== USN journal ==" -ForegroundColor Cyan
 $journalBefore = & fsutil.exe usn queryjournal $volumePath 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'No active journal; creating one (32 MiB).'
-    & fsutil.exe usn createjournal $volumePath 33554432 0 | Out-Null
+    if (Test-Path $probe) {
+        & $probe $Drive --create-journal | Out-Null
+    }
+    else {
+        # fsutil can report a spurious error on ReFS; verify below instead.
+        & fsutil.exe usn createjournal $volumePath 33554432 0 2>&1 | Out-Null
+    }
     $journalBefore = & fsutil.exe usn queryjournal $volumePath 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw 'USN journal was not created.'
+    }
 }
 Write-Host $journalBefore
 
@@ -113,6 +123,9 @@ try {
 
     if ($inc -notmatch 'renamed_000\.txt') {
         throw 'Incremental resume lost the rename (renamed_000.txt)'
+    }
+    if ($inc -match 'report_000\.txt') {
+        throw 'Incremental resume kept the old name after rename (report_000.txt)'
     }
     if ($inc -match 'report_001\.txt') {
         throw 'Incremental resume kept a deleted file (report_001.txt)'
