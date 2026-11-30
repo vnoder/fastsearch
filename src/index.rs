@@ -3,6 +3,7 @@ use std::fs::File;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
@@ -565,6 +566,10 @@ pub struct VolumeIndex {
     pub frn_map: PagedFrnMap,
     pub dead_count: usize,
     pub dead_name_bytes: usize,
+    /// O2: Reusable dir_flags buffer for path search (avoids per-query calloc).
+    dir_flags_buf: Mutex<Vec<u8>>,
+    /// O5: Reusable old-to-new slot remap buffer for compact() (avoids per-compact 8 MB alloc).
+    compact_buf: Vec<u32>,
 }
 
 impl VolumeIndex {
@@ -578,6 +583,8 @@ impl VolumeIndex {
             frn_map: PagedFrnMap::with_capacity(cap_entries),
             dead_count: 0,
             dead_name_bytes: 0,
+            dir_flags_buf: Mutex::new(Vec::new()),
+            compact_buf: Vec::new(),
         }
     }
 
@@ -754,7 +761,9 @@ impl VolumeIndex {
         }
 
         let total = self.entries.len();
-        let mut old_to_new = vec![PARENT_UNRESOLVED; total];
+        // O5: Reuse compact_buf to avoid a fresh 4*total-byte allocation each compaction.
+        self.compact_buf.clear();
+        self.compact_buf.resize(total, PARENT_UNRESOLVED);
 
         // Pass 1: In-place compaction of `entries`.
         let mut write_idx = 0usize;
@@ -763,7 +772,7 @@ impl VolumeIndex {
             if !e.is_alive() {
                 continue;
             }
-            old_to_new[old_idx] = write_idx as u32;
+            self.compact_buf[old_idx] = write_idx as u32;
             if write_idx != old_idx {
                 self.entries.set(write_idx, e);
             }
@@ -777,7 +786,7 @@ impl VolumeIndex {
         for slot in 0..write_idx {
             let mut e = *self.entries.get_unchecked(slot);
             if e.parent_idx != PARENT_ROOT && e.parent_idx != PARENT_UNRESOLVED {
-                e.parent_idx = old_to_new
+                e.parent_idx = self.compact_buf
                     .get(e.parent_idx as usize)
                     .copied()
                     .unwrap_or(PARENT_UNRESOLVED);
@@ -789,7 +798,7 @@ impl VolumeIndex {
                 chunk_refs[c_idx] += 1;
             }
         }
-        drop(old_to_new);
+        // Don't drop compact_buf — keep it for reuse next time.
 
         // Pass 3: Streaming name compaction — free each old 1 MB chunk as soon as drained.
         let mut new_arena = PagedNameArena::new();
@@ -1034,7 +1043,11 @@ impl VolumeIndex {
         let path_terms: Vec<&PreparedTerm> = terms.iter().filter(|t| t.has_sep).collect();
         let bare_terms: Vec<&PreparedTerm> = terms.iter().filter(|t| !t.has_sep).collect();
 
-        let mut dir_flags = vec![0u8; total_entries];
+        // O2: Reuse cached dir_flags buffer to avoid per-query 2 MB OS page zeroing.
+        let mut dir_flags = self.dir_flags_buf.lock().unwrap();
+        dir_flags.resize(total_entries, 0);
+        dir_flags[..total_entries].fill(0);
+        let dir_flags_slice = &mut dir_flags[..total_entries];
 
         if total_entries < 20_000 || num_threads == 1 {
             self.eval_dirs_range(
@@ -1044,12 +1057,12 @@ impl VolumeIndex {
                 &bare_terms,
                 terms,
                 query.case_sensitive,
-                &mut dir_flags,
+                dir_flags_slice,
             );
         } else {
             let chunk_size = (total_entries + num_threads - 1) / num_threads;
             thread::scope(|s| {
-                let mut chunks = dir_flags.chunks_mut(chunk_size);
+                let mut chunks = dir_flags_slice.chunks_mut(chunk_size);
                 let mut offset = 0usize;
                 while let Some(chunk) = chunks.next() {
                     let end = offset + chunk.len();
@@ -1071,7 +1084,7 @@ impl VolumeIndex {
             });
         }
 
-        let dir_flags_ref = &dir_flags;
+        let dir_flags_ref: &[u8] = dir_flags_slice;
         let pt_ref = &path_terms;
         let bt_ref = &bare_terms;
 
@@ -1307,9 +1320,12 @@ impl VolumeIndex {
             let name = self.entry_name(e);
             if lowercase {
                 if e.is_ascii() {
-                    for &b in name.as_bytes() {
-                        out.push(b.to_ascii_lowercase() as char);
-                    }
+                    // O1: Bulk memcpy + vectorized ASCII lowercase instead of per-char push.
+                    // SAFETY: `e.is_ascii()` guarantees all bytes are < 0x80, so lowercased bytes remain valid UTF-8.
+                    let v = unsafe { out.as_mut_vec() };
+                    let start = v.len();
+                    v.extend_from_slice(name.as_bytes());
+                    v[start..].make_ascii_lowercase();
                 } else {
                     for ch in name.chars() {
                         for lc in ch.to_lowercase() {
@@ -1429,6 +1445,8 @@ impl VolumeIndex {
             frn_map,
             dead_count,
             dead_name_bytes,
+            dir_flags_buf: Mutex::new(Vec::new()),
+            compact_buf: Vec::new(),
         })
     }
 }
@@ -1511,6 +1529,95 @@ fn read_i64(r: &mut impl Read) -> io::Result<i64> {
     Ok(i64::from_le_bytes(b))
 }
 
+#[inline(always)]
+fn has_zero_byte(x: u64) -> bool {
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+#[inline]
+fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = hay.len();
+    if len >= 8 {
+        let mask = (b as u64).wrapping_mul(0x0101_0101_0101_0101);
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(hay[i..i + 8].try_into().unwrap());
+            if has_zero_byte(w ^ mask) {
+                for j in 0..8 {
+                    if hay[i + j] == b {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if hay[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_byte_alpha_icase(hay: &[u8], lower_alpha: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = hay.len();
+    if len >= 8 {
+        let m = (lower_alpha as u64).wrapping_mul(0x0101_0101_0101_0101);
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(hay[i..i + 8].try_into().unwrap()) | 0x2020_2020_2020_2020;
+            if has_zero_byte(w ^ m) {
+                for j in 0..8 {
+                    if (hay[i + j] | 0x20) == lower_alpha {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        if (hay[i] | 0x20) == lower_alpha {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_byte2(hay: &[u8], b1: u8, b2: u8) -> Option<usize> {
+    let mut i = 0;
+    let len = hay.len();
+    if len >= 8 {
+        let m1 = (b1 as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let m2 = (b2 as u64).wrapping_mul(0x0101_0101_0101_0101);
+        while i + 8 <= len {
+            let w = u64::from_ne_bytes(hay[i..i + 8].try_into().unwrap());
+            if has_zero_byte(w ^ m1) || has_zero_byte(w ^ m2) {
+                for j in 0..8 {
+                    let c = hay[i + j];
+                    if c == b1 || c == b2 {
+                        return Some(i + j);
+                    }
+                }
+            }
+            i += 8;
+        }
+    }
+    while i < len {
+        let c = hay[i];
+        if c == b1 || c == b2 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Fast byte-slice substring check.
 #[inline]
 pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1522,14 +1629,14 @@ pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
         return false;
     }
     if n_len == 1 {
-        return haystack.contains(&needle[0]);
+        return find_byte(haystack, needle[0]).is_some();
     }
     let first = needle[0];
     let last_byte = needle[n_len - 1];
     let limit = haystack.len() - n_len;
     let mut i = 0usize;
     while i <= limit {
-        if let Some(pos) = haystack[i..=limit].iter().position(|&b| b == first) {
+        if let Some(pos) = find_byte(&haystack[i..=limit], first) {
             let idx = i + pos;
             if haystack[idx + n_len - 1] == last_byte
                 && haystack[idx + 1..idx + n_len - 1] == needle[1..n_len - 1]
@@ -1559,9 +1666,9 @@ pub fn contains_subslice_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8])
 
     if n_len == 1 {
         return if f_low == f_up {
-            haystack.contains(&f_low)
+            find_byte(haystack, f_low).is_some()
         } else {
-            haystack.iter().any(|&b| b == f_low || b == f_up)
+            find_byte2(haystack, f_low, f_up).is_some()
         };
     }
 
@@ -1572,7 +1679,23 @@ pub fn contains_subslice_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8])
 
     if f_low == f_up {
         while i <= limit {
-            if let Some(pos) = haystack[i..=limit].iter().position(|&b| b == f_low) {
+            if let Some(pos) = find_byte(&haystack[i..=limit], f_low) {
+                let idx = i + pos;
+                let h_last = haystack[idx + n_len - 1];
+                if (h_last == l_low || h_last == l_up)
+                    && haystack[idx + 1..idx + n_len - 1]
+                        .eq_ignore_ascii_case(&needle_lower[1..n_len - 1])
+                {
+                    return true;
+                }
+                i = idx + 1;
+            } else {
+                return false;
+            }
+        }
+    } else if f_low.is_ascii_lowercase() {
+        while i <= limit {
+            if let Some(pos) = find_byte_alpha_icase(&haystack[i..=limit], f_low) {
                 let idx = i + pos;
                 let h_last = haystack[idx + n_len - 1];
                 if (h_last == l_low || h_last == l_up)
@@ -1588,10 +1711,7 @@ pub fn contains_subslice_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8])
         }
     } else {
         while i <= limit {
-            if let Some(pos) = haystack[i..=limit]
-                .iter()
-                .position(|&b| b == f_low || b == f_up)
-            {
+            if let Some(pos) = find_byte2(&haystack[i..=limit], f_low, f_up) {
                 let idx = i + pos;
                 let h_last = haystack[idx + n_len - 1];
                 if (h_last == l_low || h_last == l_up)
