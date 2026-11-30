@@ -3,8 +3,8 @@ use fastsearch::index::{
 };
 use fastsearch::ntfs_sync::{UsnSyncStats, apply_usn_record};
 use fastsearch::win32_ntfs::{
-    FILE_ATTRIBUTE_DIRECTORY, NTFS_ROOT_INDEX, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-    USN_REASON_RENAME_NEW_NAME, parse_usn_buffer,
+    FILE_ATTRIBUTE_DIRECTORY, FileId128, NTFS_ROOT_INDEX, USN_REASON_FILE_CREATE,
+    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, VolumeKind, parse_usn_buffer,
 };
 
 fn push_usn_v2_record(
@@ -72,15 +72,29 @@ fn test_parse_usn_v2_buffer_ascii_and_unicode() {
     let mut scratch = String::new();
     let next = parse_usn_buffer(&buf, |rec| {
         rec.decode_name_into(&mut scratch);
-        decoded.push((rec.frn, rec.parent_frn, rec.is_dir(), scratch.clone()));
+        decoded.push((
+            rec.frn,
+            rec.parent_frn,
+            rec.frn_high,
+            rec.parent_frn_high,
+            rec.is_dir(),
+            scratch.clone(),
+        ));
     });
 
     assert_eq!(next, Some(9999));
     assert_eq!(
         decoded,
         vec![
-            (100, NTFS_ROOT_INDEX, true, "Projects".to_string()),
-            (101, 100, false, "测试文档_Report.txt".to_string()),
+            (
+                100,
+                NTFS_ROOT_INDEX,
+                0,
+                0,
+                true,
+                "Projects".to_string()
+            ),
+            (101, 100, 0, 0, false, "测试文档_Report.txt".to_string()),
         ]
     );
 }
@@ -162,6 +176,182 @@ fn test_mft_usn_lifecycle_compaction_and_two_stage_path_search() {
         after_compact.hits[0].full_path,
         "D:\\Archive\\fastsearch_v2\\测试报告_Final.DOCX"
     );
+}
+
+#[test]
+fn test_refs_128bit_ids_resolve_paths() {
+    let mut idx = VolumeIndex::with_capacity('R', 16);
+    idx.set_volume_kind(VolumeKind::Refs);
+
+    let root = FileId128 {
+        low: 0,
+        high: 0x600,
+    };
+    let projects = FileId128 {
+        low: 0,
+        high: 0x705,
+    };
+    let archive = FileId128 {
+        low: 0,
+        high: 0x712,
+    };
+    // report.txt was created in Projects (high = 0x705).
+    let report = FileId128 {
+        low: 9,
+        high: 0x705,
+    };
+    // moved.txt was created in Projects but now lives in Archive.
+    let moved = FileId128 {
+        low: 11,
+        high: 0x705,
+    };
+
+    let mut p_frns = PagedParentFrns::new();
+    for (id, parent, name, is_dir) in [
+        (projects, root, "Projects", true),
+        (archive, root, "Archive", true),
+        (report, projects, "report.txt", false),
+        (moved, archive, "moved.txt", false),
+    ] {
+        let frn = idx.intern_file_id(id);
+        let parent_frn = idx.intern_parent_id(parent);
+        idx.push_mft_entry_with_parent_buf(frn, parent_frn, name, is_dir, &mut p_frns);
+    }
+    idx.resolve_parents(p_frns);
+
+    let res = idx.search(&SearchQuery::new("report.txt"));
+    assert_eq!(res.total_matches, 1);
+    assert_eq!(res.hits[0].full_path, "R:\\Projects\\report.txt");
+
+    // Parent follows the move; the file ID keeps its creation directory.
+    let res_moved = idx.search(&SearchQuery::new("archive\\moved"));
+    assert_eq!(res_moved.total_matches, 1);
+    assert_eq!(res_moved.hits[0].full_path, "R:\\Archive\\moved.txt");
+
+    let internal = idx.intern_file_id(report);
+    assert_eq!(idx.file_id_of(internal), report);
+    let root_internal = idx.intern_parent_id(root);
+    assert_eq!(idx.root_internal, root_internal);
+}
+
+#[test]
+fn test_refs_snapshot_preserves_interner() {
+    let mut idx = VolumeIndex::with_capacity('R', 16);
+    idx.set_volume_kind(VolumeKind::Refs);
+    idx.journal_id = 4242;
+    idx.last_usn = 99;
+
+    let root = FileId128 {
+        low: 0,
+        high: 0x600,
+    };
+    let projects = FileId128 {
+        low: 0,
+        high: 0x705,
+    };
+    let report = FileId128 {
+        low: 7,
+        high: 0x705,
+    };
+
+    let mut p_frns = PagedParentFrns::new();
+    for (id, parent, name, is_dir) in [
+        (projects, root, "Projects", true),
+        (report, projects, "report.txt", false),
+    ] {
+        let frn = idx.intern_file_id(id);
+        let parent_frn = idx.intern_parent_id(parent);
+        idx.push_mft_entry_with_parent_buf(frn, parent_frn, name, is_dir, &mut p_frns);
+    }
+    idx.resolve_parents(p_frns);
+
+    let tmp_path = std::env::temp_dir().join("fastsearch_test_snapshot_refs.idx");
+    idx.save_to_file(&tmp_path).unwrap();
+    let mut loaded = VolumeIndex::load_from_file(&tmp_path).unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_eq!(loaded.ids.kind(), VolumeKind::Refs);
+    assert_eq!(loaded.root_internal, idx.root_internal);
+    assert_eq!(loaded.ids.len(), 3); // root + Projects + report.txt
+    assert_eq!(loaded.search(&SearchQuery::new("report.txt")).hits[0].full_path, "R:\\Projects\\report.txt");
+
+    // A USN record arriving after reload must map to the same internal key space.
+    let new_id = FileId128 {
+        low: 12,
+        high: 0x705,
+    };
+    let internal = loaded.intern_file_id(new_id);
+    assert_eq!(loaded.file_id_of(internal), new_id);
+    assert_eq!(loaded.intern_file_id(new_id), internal);
+}
+
+#[test]
+fn test_refs_compact_reclaims_interner() {
+    let mut idx = VolumeIndex::with_capacity('R', 16);
+    idx.set_volume_kind(VolumeKind::Refs);
+
+    let root = FileId128 {
+        low: 0,
+        high: 0x600,
+    };
+    let dir = FileId128 {
+        low: 0,
+        high: 0x700,
+    };
+
+    let mut p_frns = PagedParentFrns::new();
+    let dir_internal = idx.intern_file_id(dir);
+    let root_internal = idx.intern_parent_id(root);
+    idx.push_mft_entry_with_parent_buf(dir_internal, root_internal, "Data", true, &mut p_frns);
+
+    let mut files = Vec::new();
+    for i in 0..100u64 {
+        let id = FileId128 {
+            low: i + 1,
+            high: 0x700,
+        };
+        let internal = idx.intern_file_id(id);
+        let parent = idx.intern_parent_id(dir);
+        idx.push_mft_entry_with_parent_buf(
+            internal,
+            parent,
+            &format!("f{i}.txt"),
+            false,
+            &mut p_frns,
+        );
+        files.push((id, internal));
+    }
+    idx.resolve_parents(p_frns);
+    assert_eq!(idx.ids.len(), 102); // root + Data + 100 files
+
+    for (_, internal) in files.iter().take(90) {
+        assert!(idx.remove_by_frn(*internal));
+    }
+    idx.compact();
+
+    // The interner is renumbered down to root + alive entries.
+    assert_eq!(idx.ids.len(), idx.alive_count() + 1);
+    let survivor = files[99].0;
+    let internal = idx.intern_file_id(survivor);
+    assert_eq!(idx.file_id_of(internal), survivor);
+
+    let res = idx.search(&SearchQuery::new("f99.txt"));
+    assert_eq!(res.total_matches, 1);
+    assert_eq!(res.hits[0].full_path, "R:\\Data\\f99.txt");
+}
+
+#[test]
+fn test_ntfs_root_parent_with_sequence_resolves() {
+    let mut idx = VolumeIndex::with_capacity('C', 8);
+    let mut p_frns = PagedParentFrns::new();
+    // NTFS root FRN carries a sequence number in the upper 16 bits.
+    let root_with_seq = (3u64 << 48) | NTFS_ROOT_INDEX;
+    idx.push_mft_entry_with_parent_buf(10, root_with_seq, "Windows", true, &mut p_frns);
+    idx.resolve_parents(p_frns);
+
+    let res = idx.search(&SearchQuery::new("windows"));
+    assert_eq!(res.total_matches, 1);
+    assert_eq!(res.hits[0].full_path, "C:\\Windows");
 }
 
 #[test]

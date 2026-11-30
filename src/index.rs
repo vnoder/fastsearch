@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
-use crate::win32_ntfs::{NTFS_ROOT_INDEX, frn_index};
+use crate::win32_ntfs::{
+    FileId128, NTFS_ROOT_INDEX, REFS_ROOT_DIRECTORY_ID, VolumeKind, frn_index,
+};
 
 /// Sentinel `parent_idx` values when `parent_frn` is root or unresolved.
 pub const PARENT_ROOT: u32 = u32::MAX;
@@ -60,6 +62,107 @@ impl Hasher for FxHasher {
 }
 
 pub type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FxHasher>>;
+
+/// Maps 128-bit ReFS file IDs to compact internal `u64` keys.
+///
+/// NTFS uses its raw 64-bit FRN directly (identity mapping), so the table stays
+/// empty and costs nothing. ReFS IDs are 128-bit, so they are interned to a
+/// dense `u64` space that the 16-byte `Entry` and `PagedFrnMap` already
+/// understand. Internal keys start at 1 so `0` can mean "unresolved".
+#[derive(Debug, Default)]
+pub struct FileIdInterner {
+    kind: VolumeKind,
+    to_internal: HashMap<FileId128, u64>,
+    to_raw: Vec<FileId128>,
+}
+
+impl FileIdInterner {
+    pub fn new(kind: VolumeKind) -> Self {
+        let mut this = Self {
+            kind,
+            ..Default::default()
+        };
+        if kind == VolumeKind::Refs {
+            // Reserve the root directory up front so its children resolve.
+            this.intern(FileId128 {
+                low: 0,
+                high: REFS_ROOT_DIRECTORY_ID,
+            });
+        }
+        this
+    }
+
+    /// Rebuilds the table from a snapshot's raw-ID array.
+    pub fn from_raw_ids(raw_ids: Vec<FileId128>) -> Self {
+        let kind = if raw_ids.is_empty() {
+            VolumeKind::Ntfs
+        } else {
+            VolumeKind::Refs
+        };
+        let mut to_internal = HashMap::with_capacity(raw_ids.len());
+        for (idx, id) in raw_ids.iter().enumerate() {
+            to_internal.insert(*id, idx as u64 + 1);
+        }
+        Self {
+            kind,
+            to_internal,
+            to_raw: raw_ids,
+        }
+    }
+
+    pub fn kind(&self) -> VolumeKind {
+        self.kind
+    }
+
+    pub fn len(&self) -> usize {
+        self.to_raw.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.to_raw.is_empty()
+    }
+
+    pub fn raw_ids(&self) -> &[FileId128] {
+        &self.to_raw
+    }
+
+    #[inline]
+    pub fn intern(&mut self, id: FileId128) -> u64 {
+        if self.kind == VolumeKind::Ntfs {
+            return id.low;
+        }
+        if let Some(&internal) = self.to_internal.get(&id) {
+            return internal;
+        }
+        let internal = self.to_raw.len() as u64 + 1;
+        self.to_raw.push(id);
+        self.to_internal.insert(id, internal);
+        internal
+    }
+
+    #[inline]
+    pub fn get(&self, id: FileId128) -> Option<u64> {
+        if self.kind == VolumeKind::Ntfs {
+            Some(id.low)
+        } else {
+            self.to_internal.get(&id).copied()
+        }
+    }
+
+    #[inline]
+    pub fn resolve(&self, internal: u64) -> FileId128 {
+        if self.kind == VolumeKind::Ntfs {
+            return FileId128::from_u64(internal);
+        }
+        if internal == 0 {
+            return FileId128::default();
+        }
+        self.to_raw
+            .get(internal as usize - 1)
+            .copied()
+            .unwrap_or_default()
+    }
+}
 
 /// Paged flat map from 48-bit NTFS MFT record index -> `u32` slot.
 /// Uses 4 bytes/entry for contiguous MFT indices < 64M, with a sparse HashMap fallback.
@@ -466,6 +569,12 @@ impl Entry {
     }
 
     #[inline]
+    pub fn set_frn(&mut self, frn: u64) {
+        self.mft_idx = frn_index(frn) as u32;
+        self.mft_seq = (frn >> 48) as u16;
+    }
+
+    #[inline]
     pub fn name_len(&self) -> usize {
         (self.len_flags & LEN_MASK) as usize
     }
@@ -564,6 +673,10 @@ pub struct VolumeIndex {
     pub entries: PagedEntries,
     pub name_arena: PagedNameArena,
     pub frn_map: PagedFrnMap,
+    /// 128-bit -> internal `u64` mapping (empty identity table for NTFS).
+    pub ids: FileIdInterner,
+    /// Internal key of the volume root directory.
+    pub root_internal: u64,
     pub dead_count: usize,
     pub dead_name_bytes: usize,
     /// O2: Reusable dir_flags buffer for path search (avoids per-query calloc).
@@ -581,10 +694,61 @@ impl VolumeIndex {
             entries: PagedEntries::new(),
             name_arena: PagedNameArena::new(),
             frn_map: PagedFrnMap::with_capacity(cap_entries),
+            ids: FileIdInterner::new(VolumeKind::Ntfs),
+            root_internal: NTFS_ROOT_INDEX,
             dead_count: 0,
             dead_name_bytes: 0,
             dir_flags_buf: Mutex::new(Vec::new()),
             compact_buf: Vec::new(),
+        }
+    }
+
+    /// Selects the 128-bit ID scheme before any entries are inserted.
+    ///
+    /// ReFS reserves its root directory OID so parent resolution works.
+    pub fn set_volume_kind(&mut self, kind: VolumeKind) {
+        debug_assert!(
+            self.entries.is_empty(),
+            "volume kind must be selected before indexing"
+        );
+        self.ids = FileIdInterner::new(kind);
+        self.root_internal = if kind == VolumeKind::Refs {
+            self.ids
+                .get(FileId128 {
+                    low: 0,
+                    high: REFS_ROOT_DIRECTORY_ID,
+                })
+                .unwrap_or(0)
+        } else {
+            NTFS_ROOT_INDEX
+        };
+    }
+
+    #[inline]
+    pub fn intern_file_id(&mut self, id: FileId128) -> u64 {
+        self.ids.intern(id)
+    }
+
+    #[inline]
+    pub fn intern_parent_id(&mut self, id: FileId128) -> u64 {
+        self.ids.intern(id)
+    }
+
+    #[inline]
+    pub fn file_id_of(&self, internal: u64) -> FileId128 {
+        self.ids.resolve(internal)
+    }
+
+    /// True when `internal` denotes the volume root.
+    ///
+    /// NTFS still needs the 48-bit mask because the root FRN carries a
+    /// sequence number; ReFS uses the exact internal key reserved for OID 0x600.
+    #[inline]
+    fn is_root_key(&self, internal: u64) -> bool {
+        if self.ids.kind() == VolumeKind::Ntfs {
+            frn_index(internal) == NTFS_ROOT_INDEX
+        } else {
+            internal == self.root_internal
         }
     }
 
@@ -664,7 +828,7 @@ impl VolumeIndex {
                 let e = *self.entries.get_unchecked(idx);
                 if e.is_alive() {
                     let p_frn = parent_frns.get(idx);
-                    let p_idx = if frn_index(p_frn) == NTFS_ROOT_INDEX {
+                    let p_idx = if self.is_root_key(p_frn) {
                         PARENT_ROOT
                     } else {
                         self.frn_map
@@ -684,7 +848,7 @@ impl VolumeIndex {
 
     #[inline]
     fn resolve_single_parent(&self, parent_frn: u64) -> u32 {
-        if frn_index(parent_frn) == NTFS_ROOT_INDEX {
+        if self.is_root_key(parent_frn) {
             PARENT_ROOT
         } else {
             self.frn_map
@@ -780,16 +944,28 @@ impl VolumeIndex {
         }
         self.entries.truncate(write_idx);
 
-        // Pass 2: Remap `parent_idx`, rebuild `frn_map`, count per-chunk refs.
+        // Pass 2: Remap `parent_idx`, renumber ReFS IDs, rebuild `frn_map`,
+        // count per-chunk refs.
         let mut chunk_refs = vec![0u32; self.name_arena.chunks.len()];
         self.frn_map.clear();
+        let mut new_ids = (self.ids.kind() == VolumeKind::Refs)
+            .then(|| FileIdInterner::new(VolumeKind::Refs));
         for slot in 0..write_idx {
             let mut e = *self.entries.get_unchecked(slot);
+            let mut changed = false;
             if e.parent_idx != PARENT_ROOT && e.parent_idx != PARENT_UNRESOLVED {
                 e.parent_idx = self.compact_buf
                     .get(e.parent_idx as usize)
                     .copied()
                     .unwrap_or(PARENT_UNRESOLVED);
+                changed = true;
+            }
+            if let Some(ids) = new_ids.as_mut() {
+                let raw = self.ids.resolve(e.frn());
+                e.set_frn(ids.intern(raw));
+                changed = true;
+            }
+            if changed {
                 self.entries.set(slot, e);
             }
             self.frn_map.insert(e.frn(), slot as u32);
@@ -797,6 +973,11 @@ impl VolumeIndex {
             if c_idx < chunk_refs.len() {
                 chunk_refs[c_idx] += 1;
             }
+        }
+        if let Some(ids) = new_ids {
+            let root_raw = self.ids.resolve(self.root_internal);
+            self.root_internal = ids.get(root_raw).unwrap_or(0);
+            self.ids = ids;
         }
         // Don't drop compact_buf — keep it for reuse next time.
 
@@ -860,7 +1041,7 @@ impl VolumeIndex {
 
         while (cur as usize) < self.entries.len() && depth < parts.len() {
             let entry = self.entries.get_unchecked(cur as usize);
-            if !entry.is_alive() || entry.mft_idx as u64 == NTFS_ROOT_INDEX {
+            if !entry.is_alive() || self.is_root_key(entry.frn()) {
                 break;
             }
             parts[depth] = self.entry_name(entry);
@@ -1294,7 +1475,7 @@ impl VolumeIndex {
 
         while (cur as usize) < self.entries.len() && depth < parts.len() {
             let entry = self.entries.get_unchecked(cur as usize);
-            if !entry.is_alive() || entry.mft_idx as u64 == NTFS_ROOT_INDEX {
+            if !entry.is_alive() || self.is_root_key(entry.frn()) {
                 break;
             }
             parts[depth] = cur;
@@ -1342,12 +1523,12 @@ impl VolumeIndex {
         }
     }
 
-    /// Saves compact V3 snapshot (chunked entries + chunked name_arena + USN checkpoint).
+    /// Saves compact V4 snapshot (V3 + 128-bit ID interner + root key).
     pub fn save_to_file(&self, path: &Path) -> io::Result<()> {
         let file = File::create(path)?;
         let mut w = BufWriter::with_capacity(1024 * 1024, file);
 
-        w.write_all(b"FSTIDX03")?;
+        w.write_all(b"FSTIDX04")?;
         w.write_all(&[self.drive_letter as u8])?;
         w.write_all(&self.journal_id.to_le_bytes())?;
         w.write_all(&self.last_usn.to_le_bytes())?;
@@ -1356,6 +1537,12 @@ impl VolumeIndex {
         w.write_all(&(self.dead_name_bytes as u64).to_le_bytes())?;
         w.write_all(&(self.name_arena.chunks.len() as u64).to_le_bytes())?;
         w.write_all(&(self.name_arena.total_bytes as u64).to_le_bytes())?;
+        w.write_all(&self.root_internal.to_le_bytes())?;
+        w.write_all(&(self.ids.len() as u64).to_le_bytes())?;
+        for id in self.ids.raw_ids() {
+            w.write_all(&id.low.to_le_bytes())?;
+            w.write_all(&id.high.to_le_bytes())?;
+        }
 
         self.entries
             .for_each_slice_in_range(0, self.entries.len(), |_, slice| {
@@ -1383,12 +1570,17 @@ impl VolumeIndex {
 
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != b"FSTIDX03" {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid snapshot magic",
-            ));
-        }
+        let is_v4 = match &magic {
+            b"FSTIDX04" => true,
+            // V3 snapshots predate ReFS support and are NTFS-only.
+            b"FSTIDX03" => false,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid snapshot magic",
+                ));
+            }
+        };
 
         let mut drive_buf = [0u8; 1];
         r.read_exact(&mut drive_buf)?;
@@ -1401,6 +1593,20 @@ impl VolumeIndex {
         let dead_name_bytes = read_u64(&mut r)? as usize;
         let chunk_count = read_u64(&mut r)? as usize;
         let total_name_bytes = read_u64(&mut r)? as usize;
+
+        let (ids, root_internal) = if is_v4 {
+            let root_internal = read_u64(&mut r)?;
+            let id_count = read_u64(&mut r)? as usize;
+            let mut raw_ids = Vec::with_capacity(id_count);
+            for _ in 0..id_count {
+                let low = read_u64(&mut r)?;
+                let high = read_u64(&mut r)?;
+                raw_ids.push(FileId128 { low, high });
+            }
+            (FileIdInterner::from_raw_ids(raw_ids), root_internal)
+        } else {
+            (FileIdInterner::new(VolumeKind::Ntfs), NTFS_ROOT_INDEX)
+        };
 
         let mut entries = PagedEntries::new();
         let mut frn_map = PagedFrnMap::with_capacity(entry_count);
@@ -1443,6 +1649,8 @@ impl VolumeIndex {
                 total_bytes: total_name_bytes,
             },
             frn_map,
+            ids,
+            root_internal,
             dead_count,
             dead_name_bytes,
             dir_flags_buf: Mutex::new(Vec::new()),
