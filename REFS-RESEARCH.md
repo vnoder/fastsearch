@@ -210,3 +210,59 @@ ReFS 版本号是 `major.minor` 打包值，位于 VBR 偏移 `0x28`，随格式
 Dismount-VHD -Path "$env:TEMP\fastsearch-refs-test.vhdx"
 Remove-Item "$env:TEMP\fastsearch-refs-test.vhdx"
 ```
+
+---
+
+## 10. ReFS 有没有 MFT 等价物？
+
+**磁盘上有，在线 API 没有。**
+
+| 结构 | 作用 | 是否包含普通文件 |
+|---|---|---|
+| Object Table（root #0/#5） | OID → 对象 B+tree 位置，是 ReFS 里最接近 `$MFT` 的表 | ❌ 只有目录和系统对象；普通文件没有自己的 Object Table 条目 |
+| Parent-Child Table（root #4） | 目录 → 目录的父子关系，支持自顶向下遍历 | ❌ 只记录目录到目录/安全映射，不记录普通文件 |
+| 每个目录自己的 B+tree | 目录项（文件名、File ID、属性、数据位置） | ✅ 文件是**父目录 B+tree 里的行**，不在任何全局平面表里 |
+
+微软文档里的相关 FSCTL：
+
+- `FSCTL_GET_REFS_VOLUME_DATA`（`0x902D8`）：只返回卷版本、扇区/簇大小、空闲簇等元数据，**不枚举文件**。
+- `FSCTL_ENUM_USN_DATA`：文档明确要求 NTFS 卷；ReFS 实测返回 `ERROR_INVALID_FUNCTION`。
+- `FSCTL_READ_USN_JOURNAL`：读变更日志，不是全量快照。
+
+所以在线枚举只有两条路：
+
+1. **目录遍历**（当前实现）：`GetFileInformationByHandleEx(FileIdExtdDirectoryInfo)` 逐目录拿 128-bit ID + 名称 + 属性；
+2. **直接解析原始卷**：打开 `\\.\X:` 读扇区，按 VBR → SUPB → CHKP → Container Table → Object Table → 各目录 B+tree 走一遍。这等价于离线解析器（libfsrefs / forefst）在线运行，能拿到 Object Table 和 Parent-Child Table，但：
+
+   - 格式未公开、版本碎片化（3.4–3.14 结构有差异）；
+   - 卷在运行中持续 CoW 写入，读到的是不一致快照；
+   - 实现量远大于目录遍历。
+
+**结论**：ReFS 没有 NTFS `$MFT` 那种「一张平面表扫全卷」的在线接口。目录遍历是微软支持的在线路径；对象表/Parent-Child 表只在离线原始镜像解析里有意义。若后续目录遍历性能不够，再考虑并行遍历或原始卷 B+tree 解析。
+
+---
+
+## 11. Everything 的 ReFS 实现（对照）
+
+本地逆向工程 `D:\craft\everything-rs` 复刻的是 **Everything 1.4.1.1032**：
+
+- 只有 NTFS `$MFT` + USN 路径；
+- `engine/elevate.rs::is_ntfs()` 只匹配字符串 `"NTFS"`，ReFS 被判为非 NTFS；
+- 非 NTFS 卷走 `engine/index/walk.rs` 的并行目录遍历，walk 出来的 `Item.frn = 0`，没有 ReFS 专用代码；
+- 源码中搜索 `ReFS` / `REFS` **零命中**。
+
+Everything **1.5** 才原生支持 ReFS，官方文档与论坛给出的机制是：
+
+- 初始索引：没有 MFT，用 **`FileIdExtdDirectoryInfo`** 爬目录，所以比 NTFS 慢；
+- 变更监听：**USN Journal**；
+- INI 有 `refs_file_id_extd_directory_info_buffer_size`，默认 **64 KB**；
+- 根目录 OID 固定 `0x600`。
+
+这与本项目当前实现一致：`FileIdExtdDirectoryInfo` + 64 KB 缓冲 + USN 增量 + 根 OID 0x600。区别是我们额外把 128-bit ID intern 成 u64 以保持 16 字节 `Entry`，并用快照持久化 interner。
+
+参考：
+
+- <https://www.voidtools.com/en-us/support/everything/indexes/>（ReFS 索引 / USN Journal）
+- <https://www.voidtools.com/en-us/support/everything/whats_new/>（Everything 1.5 新增 ReFS Support）
+- <https://www.voidtools.com/forum/viewtopic.php?t=17861>（void：「ReFS uses FileIdExtdDirectoryInfo for indexing and the USN Journal for live updates」）
+
