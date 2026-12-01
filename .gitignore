@@ -3,6 +3,7 @@
 # Rust build output
 /target/
 **/target/
+/target_opt/
 # Cargo lock (optional, uncomment if you want to ignore it)
 # Cargo.lock
 # Executable files

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use fastsearch::index::{PagedParentFrns, SearchQuery, VolumeIndex};
 use fastsearch::ntfs_sync::{LoadMode, open_or_build_index, sync_usn_with_handle};
-use fastsearch::win32_ntfs::{NTFS_ROOT_INDEX, VolumeHandle};
+use fastsearch::win32_ntfs::{NTFS_ROOT_INDEX, VolumeHandle, VolumeKind};
 
 fn print_usage() {
     println!("fastsearch - Rust NTFS MFT + USN Journal 索引与检索速度验证工具\n");
@@ -276,7 +276,7 @@ fn main() {
         i += 1;
     }
 
-    println!("正在索引 NTFS 卷 {drive_char}: ...");
+    println!("正在索引卷 {drive_char}: ...");
     let (mut index, mode) = match open_or_build_index(drive_char, snapshot_path.as_deref()) {
         Ok(res) => res,
         Err(e) => {
@@ -287,13 +287,23 @@ fn main() {
 
     match mode {
         LoadMode::MftFullBuild(stats) => {
-            println!("=== MFT 全量索引完成 ===");
+            println!("=== {} 全量索引完成 ===", stats.volume_kind.as_str());
+            if stats.volume_kind == VolumeKind::Refs && !stats.journal_active {
+                println!(
+                    "警告: 未启用 USN Journal，本次为目录全量遍历；增量恢复不可用（可运行 `fsutil usn createjournal <盘符>: 33554432 0` 启用）"
+                );
+            }
+            if stats.journal_truncated {
+                println!(
+                    "警告: 索引期间 USN 日志发生回绕，遍历期间的部分变更可能未追平"
+                );
+            }
             println!(
-                "读取记录: {} 条 (MFT 预估 ~{} 条)",
-                stats.mft_records_read, stats.estimated_mft_records
+                "读取记录: {} 条 (估算条目 ~{}, USN 记录版本: V{})",
+                stats.mft_records_read, stats.estimated_mft_records, stats.usn_record_major_version
             );
             println!(
-                "MFT 枚举耗时: {:.2} ms ({:.0} 条/秒)",
+                "扫描耗时: {:.2} ms ({:.0} 条/秒)",
                 stats.mft_scan_ms,
                 stats.mft_records_read as f64 / (stats.mft_scan_ms / 1000.0).max(0.0001)
             );
@@ -308,7 +318,11 @@ fn main() {
             snapshot_load_ms,
             usn_sync,
         } => {
-            println!("=== USN 增量断点恢复完成 ===");
+            println!(
+                "=== {} USN 增量断点恢复完成 (USN 记录版本: V{}) ===",
+                usn_sync.volume_kind.as_str(),
+                usn_sync.usn_record_major_version
+            );
             println!("加载本地快照耗时: {:.2} ms", snapshot_load_ms);
             println!(
                 "USN 增量追平: 读取 {} 条 (新增/改名 {}, 删除 {}), USN {} -> {}, 耗时 {:.2} ms",
